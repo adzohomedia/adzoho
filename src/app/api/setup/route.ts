@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 export async function POST(request: Request) {
   if (!isServerConfigured()) {
     return NextResponse.json(
-      { error: 'Server environment variables are not configured yet.' },
+      { error: 'Workspace setup is currently unavailable.' },
       { status: 503 }
     );
   }
@@ -36,7 +36,7 @@ export async function POST(request: Request) {
   const { adminSetupSecret, adminEmail } = getServerSecrets();
   if (!adminSetupSecret || adminSetupSecret.length < 12) {
     return NextResponse.json(
-      { error: 'ADMIN_SETUP_SECRET must be configured on the server.' },
+      { error: 'Workspace setup is currently unavailable.' },
       { status: 503 }
     );
   }

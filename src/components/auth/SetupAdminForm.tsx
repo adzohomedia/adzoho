@@ -137,7 +137,7 @@ export function SetupAdminForm() {
           Server setup passphrase
         </label>
         <p className="text-xs text-[#646870] mb-1.5">
-          Must match ADMIN_SETUP_SECRET in your server environment.
+          Enter the private setup passphrase configured for your workspace.
         </p>
         <input
           id={secretId}
