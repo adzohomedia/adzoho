@@ -1,4 +1,5 @@
 import 'server-only';
+import { after } from 'next/server';
 import { createServiceSupabaseClient } from '@/lib/supabase/server';
 import { decryptText, hashInviteToken } from '@/lib/security/crypto';
 import {
@@ -27,6 +28,21 @@ function safeDecrypt(ciphertext: string): string {
     return decryptText(ciphertext);
   } catch {
     return '[Unable to decrypt content]';
+  }
+}
+
+function runAfterResponse(fn: () => Promise<unknown>): void {
+  try {
+    after(async () => {
+      try {
+        await fn();
+      } catch {
+        // Ignore background failure so user response is never blocked
+      }
+    });
+  } catch {
+    // Outside Next.js request scope (e.g., unit tests)
+    void Promise.resolve(fn()).catch(() => {});
   }
 }
 
@@ -86,7 +102,8 @@ export async function listGroupsForUser(params: {
       .from('messages')
       .select('id, group_id, sender_id, encrypted_content, is_internal, redacted, created_at')
       .in('group_id', groupIds)
-      .order('created_at', { ascending: false }),
+      .order('created_at', { ascending: false })
+      .limit(Math.max(groupIds.length * 40, 250)),
     service
       .from('group_read_state')
       .select('group_id, last_read_at')
@@ -210,25 +227,23 @@ export async function getGroupWorkspaceData(params: {
 }> {
   const service = createServiceSupabaseClient();
 
-  const { data: group } = await service
-    .from('groups')
-    .select('id, name, project_code, description, relay_address, sla_hours, archived, updated_at')
-    .eq('id', params.groupId)
-    .maybeSingle();
-
-  if (!group) {
-    return { group: null, members: [], tickets: [], messages: [], readReceipts: [] };
-  }
-
-  const { data: memberRows } = await service
-    .from('group_members')
-    .select('user_id')
-    .eq('group_id', params.groupId);
-
-  const memberIds = (memberRows ?? []).map((m) => m.user_id as string);
-
-  // Also fetch any senders in messages/tickets (for example Admin who posted without being in group_members)
-  const [msgRowsRes, ticketRowsRes] = await Promise.all([
+  const [
+    groupRes,
+    memberRowsRes,
+    msgRowsRes,
+    ticketRowsRes,
+    attRowsRes,
+    readRowsRes,
+  ] = await Promise.all([
+    service
+      .from('groups')
+      .select('id, name, project_code, description, relay_address, sla_hours, archived, updated_at')
+      .eq('id', params.groupId)
+      .maybeSingle(),
+    service
+      .from('group_members')
+      .select('user_id')
+      .eq('group_id', params.groupId),
     service
       .from('messages')
       .select(
@@ -243,8 +258,25 @@ export async function getGroupWorkspaceData(params: {
       )
       .eq('group_id', params.groupId)
       .order('updated_at', { ascending: false }),
+    service
+      .from('attachments')
+      .select('id, message_id, filename, mime_type, size_bytes, is_internal')
+      .eq('group_id', params.groupId),
+    params.viewerRole === 'admin'
+      ? service
+          .from('group_read_state')
+          .select('user_id, last_read_at')
+          .eq('group_id', params.groupId)
+          .order('last_read_at', { ascending: false })
+      : Promise.resolve({ data: [] as Array<{ user_id: string; last_read_at: string }> }),
   ]);
 
+  const group = groupRes.data;
+  if (!group) {
+    return { group: null, members: [], tickets: [], messages: [], readReceipts: [] };
+  }
+
+  const memberIds = (memberRowsRes.data ?? []).map((m) => m.user_id as string);
   const rawMsgs = msgRowsRes.data ?? [];
   const rawTickets = ticketRowsRes.data ?? [];
 
@@ -275,20 +307,12 @@ export async function getGroupWorkspaceData(params: {
     .map((id) => profilesById.get(id))
     .filter((m): m is PublicMemberDTO => Boolean(m));
 
-  const msgIds = rawMsgs.map((m) => m.id as string);
   const attachmentsByMessageId = new Map<string, RawAttachmentRow[]>();
-  if (msgIds.length > 0) {
-    const { data: attRows } = await service
-      .from('attachments')
-      .select('id, message_id, filename, mime_type, size_bytes, is_internal')
-      .in('message_id', msgIds);
-
-    for (const att of (attRows ?? []) as RawAttachmentRow[]) {
-      if (!att.message_id) continue;
-      const list = attachmentsByMessageId.get(att.message_id) ?? [];
-      list.push(att);
-      attachmentsByMessageId.set(att.message_id, list);
-    }
+  for (const att of (attRowsRes.data ?? []) as RawAttachmentRow[]) {
+    if (!att.message_id) continue;
+    const list = attachmentsByMessageId.get(att.message_id) ?? [];
+    list.push(att);
+    attachmentsByMessageId.set(att.message_id, list);
   }
 
   const decryptedMessages: RawMessageRow[] = rawMsgs.map((m) => ({
@@ -328,44 +352,49 @@ export async function getGroupWorkspaceData(params: {
     resolvedAt: (t.resolved_at as string | null) ?? null,
   }));
 
-  // Mark group read state for this viewer
-  await service.from('group_read_state').upsert(
-    {
-      group_id: params.groupId,
-      user_id: params.viewerId,
-      last_read_at: new Date().toISOString(),
-    },
-    { onConflict: 'group_id,user_id' }
-  );
+  const readReceipts: ReadReceiptDTO[] =
+    params.viewerRole === 'admin'
+      ? (readRowsRes.data ?? [])
+          .map((row): ReadReceiptDTO | null => {
+            const profile = profilesById.get(row.user_id as string);
+            if (!profile || profile.role === 'admin') return null;
+            return {
+              userId: row.user_id as string,
+              displayName: profile.displayName,
+              role: profile.role,
+              lastReadAt: row.last_read_at as string,
+            };
+          })
+          .filter((r): r is ReadReceiptDTO => r !== null)
+      : [];
 
-  // If admin is opening this group, mark messages read_by_admin and gather member read receipts
-  let readReceipts: ReadReceiptDTO[] = [];
-  if (params.viewerRole === 'admin') {
-    const [, readRowsRes] = await Promise.all([
-      service
-        .from('messages')
-        .update({ read_by_admin: true })
-        .eq('group_id', params.groupId)
-        .eq('read_by_admin', false),
-      service
-        .from('group_read_state')
-        .select('user_id, last_read_at')
-        .eq('group_id', params.groupId)
-        .order('last_read_at', { ascending: false }),
-    ]);
-
-    readReceipts = (readRowsRes.data ?? [])
-      .map((row): ReadReceiptDTO | null => {
-        const profile = profilesById.get(row.user_id as string);
-        if (!profile || profile.role === 'admin') return null;
-        return {
-          userId: row.user_id as string,
-          displayName: profile.displayName,
-          role: profile.role,
-          lastReadAt: row.last_read_at as string,
-        };
-      })
-      .filter((r): r is ReadReceiptDTO => r !== null);
+  // Mark read state asynchronously after response begins streaming so thread loads without write latency
+  if (params.viewerRole === 'admin' || memberIds.includes(params.viewerId)) {
+    runAfterResponse(async () => {
+      const writes: Array<PromiseLike<unknown>> = [
+        service.from('group_read_state').upsert(
+          {
+            group_id: params.groupId,
+            user_id: params.viewerId,
+            last_read_at: new Date().toISOString(),
+          },
+          { onConflict: 'group_id,user_id' }
+        ),
+      ];
+      if (
+        params.viewerRole === 'admin' &&
+        rawMsgs.some((m) => !m.read_by_admin)
+      ) {
+        writes.push(
+          service
+            .from('messages')
+            .update({ read_by_admin: true })
+            .eq('group_id', params.groupId)
+            .eq('read_by_admin', false)
+        );
+      }
+      await Promise.all(writes);
+    });
   }
 
   const publicMsgs = messages.filter((m) => !m.isInternal);
@@ -404,7 +433,10 @@ export async function getGroupWorkspaceData(params: {
   };
 }
 
-export async function listAdminMembers(): Promise<AdminMemberDTO[]> {
+export async function listAdminMembers(options?: {
+  includeGroups?: boolean;
+}): Promise<AdminMemberDTO[]> {
+  const includeGroups = options?.includeGroups ?? true;
   const service = createServiceSupabaseClient();
 
   const [profilesRes, contactsRes, membershipsRes, groupsRes] = await Promise.all([
@@ -413,8 +445,12 @@ export async function listAdminMembers(): Promise<AdminMemberDTO[]> {
       .select('id, display_name, role, status, name_locked, created_at')
       .order('created_at', { ascending: false }),
     service.from('private_user_contacts').select('user_id, encrypted_email'),
-    service.from('group_members').select('user_id, group_id'),
-    service.from('groups').select('id, name'),
+    includeGroups
+      ? service.from('group_members').select('user_id, group_id')
+      : Promise.resolve({ data: [] as Array<{ user_id: string; group_id: string }> }),
+    includeGroups
+      ? service.from('groups').select('id, name')
+      : Promise.resolve({ data: [] as Array<{ id: string; name: string }> }),
   ]);
 
   const emailByUserId = new Map<string, string>();

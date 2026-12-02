@@ -1,3 +1,4 @@
+import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { getAuthenticatedContext, getHomePathForRole } from '@/lib/data/auth';
 import { hasAnyAdmin } from '@/lib/data/queries';
@@ -29,12 +30,17 @@ export default async function HomePage() {
     );
   }
 
-  const adminExists = await hasAnyAdmin();
+  const cookieStore = await cookies();
+  const hasSessionCookie = cookieStore.getAll().some((c) => c.name.startsWith('sb-'));
+
+  const [adminExists, ctx] = await Promise.all([
+    hasAnyAdmin(),
+    hasSessionCookie ? getAuthenticatedContext() : Promise.resolve(null),
+  ]);
   if (!adminExists) {
     redirect('/setup');
   }
 
-  const ctx = await getAuthenticatedContext();
   if (ctx) {
     redirect(getHomePathForRole(ctx.profile.role));
   }

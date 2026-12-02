@@ -22,11 +22,13 @@ function GroupSidebarItem({
   group,
   href,
   active,
+  onNavigate,
   onDelete,
 }: {
   group: GroupSummaryDTO;
   href: string;
   active: boolean;
+  onNavigate: () => void;
   onDelete?: (group: GroupSummaryDTO) => void;
 }) {
   const initial = group.name.trim().charAt(0).toLocaleUpperCase() || 'G';
@@ -40,6 +42,7 @@ function GroupSidebarItem({
     <div className="relative group/item">
       <Link
         href={href}
+        onClick={onNavigate}
         aria-current={active ? 'page' : undefined}
         className={`flex items-start gap-3 px-3 py-2.5 rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-[#8a6216] ${
           active
@@ -146,7 +149,16 @@ export function MessengerLayout({
   emptyMessage,
 }: MessengerLayoutProps) {
   const [query, setQuery] = useState('');
+  const [pendingNav, setPendingNav] = useState<{
+    targetId: string;
+    fromActiveId: string | undefined;
+  } | null>(null);
   const searchInputId = useId();
+
+  const optimisticActiveId =
+    pendingNav && pendingNav.fromActiveId === activeGroupId
+      ? pendingNav.targetId
+      : activeGroupId;
 
   const q = query.trim().toLowerCase();
   const filtered = q
@@ -221,15 +233,23 @@ export function MessengerLayout({
                 : emptyMessage ?? 'No active project groups are assigned yet.'}
             </p>
           ) : (
-            filtered.map((g) => (
-              <GroupSidebarItem
-                key={g.id}
-                group={g}
-                href={`${basePath}/${g.id}`}
-                active={g.id === activeGroupId}
-                onDelete={onDeleteGroup}
-              />
-            ))
+            filtered.map((g) => {
+              const isSelected = g.id === optimisticActiveId;
+              const displayGroup =
+                isSelected && g.unreadCount > 0 ? { ...g, unreadCount: 0 } : g;
+              return (
+                <GroupSidebarItem
+                  key={g.id}
+                  group={displayGroup}
+                  href={`${basePath}/${g.id}`}
+                  active={isSelected}
+                  onNavigate={() =>
+                    setPendingNav({ targetId: g.id, fromActiveId: activeGroupId })
+                  }
+                  onDelete={onDeleteGroup}
+                />
+              );
+            })
           )}
         </nav>
       </aside>

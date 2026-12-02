@@ -20,25 +20,31 @@ export const getAuthenticatedContext = cache(
     }
 
     const supabase = await createServerSupabaseClient();
+    const hasAalFn = typeof supabase.auth.mfa?.getAuthenticatorAssuranceLevel === 'function';
+    const [userRes, aalRes] = await Promise.all([
+      supabase.auth.getUser(),
+      hasAalFn
+        ? supabase.auth.mfa.getAuthenticatorAssuranceLevel()
+        : Promise.resolve({ data: null }),
+    ]);
+
     const {
       data: { user },
       error: authError,
-    } = await supabase.auth.getUser();
+    } = userRes;
 
     if (authError || !user) {
       return null;
     }
 
     // Fail closed if the account has a verified MFA factor and has not completed aal2 verification
-    if (typeof supabase.auth.mfa?.getAuthenticatorAssuranceLevel === 'function') {
-      const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-      if (
-        aalData &&
-        aalData.nextLevel === 'aal2' &&
-        aalData.currentLevel !== 'aal2'
-      ) {
-        return null;
-      }
+    const aalData = aalRes.data;
+    if (
+      aalData &&
+      aalData.nextLevel === 'aal2' &&
+      aalData.currentLevel !== 'aal2'
+    ) {
+      return null;
     }
 
     const service = createServiceSupabaseClient();

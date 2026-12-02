@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { after, NextResponse } from 'next/server';
 import { requireApiUser, verifyGroupAccess } from '@/lib/data/auth';
 import { getGroupWorkspaceData } from '@/lib/data/queries';
 import { sendMessageSchema, isUuid } from '@/lib/security/validation';
@@ -7,6 +7,21 @@ import { checkRateLimit } from '@/lib/security/rate-limit';
 import { createServiceSupabaseClient } from '@/lib/supabase/server';
 import { logAuditEvent } from '@/lib/security/audit';
 import { sendActivityNotification } from '@/lib/email/notifier';
+import type { AttachmentDTO, ThreadMessageDTO } from '@/lib/data/types';
+
+function schedulePostSendWork(fn: () => Promise<void>): void {
+  try {
+    after(async () => {
+      try {
+        await fn();
+      } catch {
+        // Non-blocking background maintenance
+      }
+    });
+  } catch {
+    void fn().catch(() => {});
+  }
+}
 
 export async function GET(
   _request: Request,
@@ -113,37 +128,42 @@ export async function POST(
 
   const service = createServiceSupabaseClient();
 
-  if (parsed.data.attachmentIds.length > 0) {
-    const { data: pendingAtts } = await service
-      .from('attachments')
-      .select('id')
-      .in('id', parsed.data.attachmentIds)
-      .eq('group_id', groupId)
-      .eq('uploaded_by', auth.ctx.userId)
-      .is('message_id', null);
+  const [pendingAttsRes, ticketCheckRes] = await Promise.all([
+    parsed.data.attachmentIds.length > 0
+      ? service
+          .from('attachments')
+          .select('id')
+          .in('id', parsed.data.attachmentIds)
+          .eq('group_id', groupId)
+          .eq('uploaded_by', auth.ctx.userId)
+          .is('message_id', null)
+      : Promise.resolve({ data: null }),
+    parsed.data.ticketId
+      ? service
+          .from('tickets')
+          .select('id, group_id')
+          .eq('id', parsed.data.ticketId)
+          .eq('group_id', groupId)
+          .maybeSingle()
+      : Promise.resolve({ data: null }),
+  ]);
 
-    if ((pendingAtts ?? []).length === 0 && parsed.data.content.length === 0) {
-      return NextResponse.json(
-        { error: 'Valid pending attachments or message text are required.' },
-        { status: 400 }
-      );
-    }
+  if (
+    parsed.data.attachmentIds.length > 0 &&
+    (pendingAttsRes.data ?? []).length === 0 &&
+    parsed.data.content.length === 0
+  ) {
+    return NextResponse.json(
+      { error: 'Valid pending attachments or message text are required.' },
+      { status: 400 }
+    );
   }
 
-  if (parsed.data.ticketId) {
-    const { data: ticket } = await service
-      .from('tickets')
-      .select('id, group_id')
-      .eq('id', parsed.data.ticketId)
-      .eq('group_id', groupId)
-      .maybeSingle();
-
-    if (!ticket) {
-      return NextResponse.json(
-        { error: 'Ticket does not belong to this group.' },
-        { status: 400 }
-      );
-    }
+  if (parsed.data.ticketId && !ticketCheckRes.data) {
+    return NextResponse.json(
+      { error: 'Ticket does not belong to this group.' },
+      { status: 400 }
+    );
   }
 
   const encryptedContent = encryptText(parsed.data.content);
@@ -166,8 +186,9 @@ export async function POST(
     return NextResponse.json({ error: 'Failed to store message.' }, { status: 500 });
   }
 
+  let linkedAttachments: AttachmentDTO[] = [];
   if (parsed.data.attachmentIds.length > 0) {
-    await service
+    const { data: updatedAtts } = await service
       .from('attachments')
       .update({
         message_id: inserted.id,
@@ -176,111 +197,146 @@ export async function POST(
       .in('id', parsed.data.attachmentIds)
       .eq('group_id', groupId)
       .eq('uploaded_by', auth.ctx.userId)
-      .is('message_id', null);
+      .is('message_id', null)
+      .select('id, filename, mime_type, size_bytes, is_internal');
+
+    linkedAttachments = (updatedAtts ?? []).map((att) => ({
+      id: att.id as string,
+      filename: att.filename as string,
+      mimeType: att.mime_type as string,
+      sizeBytes: Number(att.size_bytes),
+      isInternal: Boolean(att.is_internal),
+    }));
   }
 
-  await service
-    .from('groups')
-    .update({ updated_at: new Date().toISOString() })
-    .eq('id', groupId);
+  const nowIso = new Date().toISOString();
+  schedulePostSendWork(async () => {
+    const writes: Array<PromiseLike<unknown>> = [
+      service.from('groups').update({ updated_at: nowIso }).eq('id', groupId),
+      logAuditEvent(service, {
+        actorId: auth.ctx.userId,
+        action: 'message.sent',
+        targetType: 'message',
+        targetId: inserted.id as string,
+        metadata: {
+          groupId,
+          ticketId: parsed.data.ticketId ?? null,
+          isInternal,
+          attachmentCount: parsed.data.attachmentIds.length,
+        },
+      }),
+    ];
 
-  if (parsed.data.ticketId) {
-    await service
-      .from('tickets')
-      .update({ updated_at: new Date().toISOString() })
-      .eq('id', parsed.data.ticketId);
-  }
-
-  await logAuditEvent(service, {
-    actorId: auth.ctx.userId,
-    action: 'message.sent',
-    targetType: 'message',
-    targetId: inserted.id as string,
-    metadata: {
-      groupId,
-      ticketId: parsed.data.ticketId ?? null,
-      isInternal,
-      attachmentCount: parsed.data.attachmentIds.length,
-    },
-  });
-
-  // Fire optional privacy-safe notifications if RESEND_API_KEY is configured
-  if (process.env.RESEND_API_KEY) {
-    try {
-      const [{ data: grp }, { data: members }] = await Promise.all([
+    if (parsed.data.ticketId) {
+      writes.push(
         service
-          .from('groups')
-          .select('name, relay_address')
-          .eq('id', groupId)
-          .single(),
-        service
-          .from('group_members')
-          .select('user_id')
-          .eq('group_id', groupId)
-          .neq('user_id', auth.ctx.userId),
-      ]);
+          .from('tickets')
+          .update({ updated_at: nowIso })
+          .eq('id', parsed.data.ticketId)
+      );
+    }
 
-      const memberIds = (members ?? []).map((m) => m.user_id as string);
-      if (grp && memberIds.length > 0) {
-        const { data: targetProfiles } = await service
-          .from('profiles')
-          .select('id, role, status')
-          .in('id', memberIds)
-          .eq('status', 'active');
+    await Promise.all(writes);
 
-        const employeeEmails: string[] = [];
-        const clientEmails: string[] = [];
+    // Fire optional privacy-safe notifications if RESEND_API_KEY is configured
+    if (process.env.RESEND_API_KEY) {
+      try {
+        const [{ data: grp }, { data: members }] = await Promise.all([
+          service
+            .from('groups')
+            .select('name, relay_address')
+            .eq('id', groupId)
+            .single(),
+          service
+            .from('group_members')
+            .select('user_id')
+            .eq('group_id', groupId)
+            .neq('user_id', auth.ctx.userId),
+        ]);
 
-        const eligibleIds = (targetProfiles ?? [])
-          .filter((p) => !isInternal || p.role !== 'client')
-          .map((p) => p.id as string);
+        const memberIds = (members ?? []).map((m) => m.user_id as string);
+        if (grp && memberIds.length > 0) {
+          const { data: targetProfiles } = await service
+            .from('profiles')
+            .select('id, role, status')
+            .in('id', memberIds)
+            .eq('status', 'active');
 
-        if (eligibleIds.length > 0) {
-          const { data: contacts } = await service
-            .from('private_user_contacts')
-            .select('user_id, encrypted_email')
-            .in('user_id', eligibleIds);
+          const employeeEmails: string[] = [];
+          const clientEmails: string[] = [];
 
-          const roleById = new Map<string, string>(
-            (targetProfiles ?? []).map((p) => [p.id as string, p.role as string])
-          );
+          const eligibleIds = (targetProfiles ?? [])
+            .filter((p) => !isInternal || p.role !== 'client')
+            .map((p) => p.id as string);
 
-          for (const c of contacts ?? []) {
-            try {
-              const decrypted = decryptText(c.encrypted_email as string);
-              const role = roleById.get(c.user_id as string);
-              if (role === 'client') clientEmails.push(decrypted);
-              else employeeEmails.push(decrypted);
-            } catch {
-              // ignore unparseable contact
+          if (eligibleIds.length > 0) {
+            const { data: contacts } = await service
+              .from('private_user_contacts')
+              .select('user_id, encrypted_email')
+              .in('user_id', eligibleIds);
+
+            const roleById = new Map<string, string>(
+              (targetProfiles ?? []).map((p) => [p.id as string, p.role as string])
+            );
+
+            for (const c of contacts ?? []) {
+              try {
+                const decrypted = decryptText(c.encrypted_email as string);
+                const role = roleById.get(c.user_id as string);
+                if (role === 'client') clientEmails.push(decrypted);
+                else employeeEmails.push(decrypted);
+              } catch {
+                // ignore unparseable contact
+              }
             }
           }
-        }
 
-        if (employeeEmails.length > 0) {
-          await sendActivityNotification({
-            recipientEmails: employeeEmails,
-            senderDisplayName: auth.ctx.profile.display_name,
-            groupName: grp.name as string,
-            groupPath: `/app/groups/${groupId}`,
-          });
+          if (employeeEmails.length > 0) {
+            await sendActivityNotification({
+              recipientEmails: employeeEmails,
+              senderDisplayName: auth.ctx.profile.display_name,
+              groupName: grp.name as string,
+              groupPath: `/app/groups/${groupId}`,
+            });
+          }
+          if (clientEmails.length > 0 && !isInternal) {
+            await sendActivityNotification({
+              recipientEmails: clientEmails,
+              senderDisplayName: auth.ctx.profile.display_name,
+              groupName: grp.name as string,
+              groupPath: `/portal/groups/${groupId}`,
+            });
+          }
         }
-        if (clientEmails.length > 0 && !isInternal) {
-          await sendActivityNotification({
-            recipientEmails: clientEmails,
-            senderDisplayName: auth.ctx.profile.display_name,
-            groupName: grp.name as string,
-            groupPath: `/portal/groups/${groupId}`,
-          });
-        }
+      } catch {
+        // Notification errors never block message delivery
       }
-    } catch {
-      // Notification errors never block message delivery
     }
-  }
+  });
+
+  const messageDto: ThreadMessageDTO = {
+    id: inserted.id as string,
+    groupId,
+    ticketId: parsed.data.ticketId ?? null,
+    senderId: auth.ctx.userId,
+    senderDisplayName: auth.ctx.profile.display_name,
+    senderRole: auth.ctx.profile.role,
+    content: parsed.data.content,
+    isInternal,
+    source: 'web',
+    redacted: false,
+    readByAdmin: auth.ctx.profile.role === 'admin',
+    createdAt: inserted.created_at as string,
+    attachments: linkedAttachments,
+  };
 
   return NextResponse.json(
-    { ok: true, messageId: inserted.id, createdAt: inserted.created_at },
+    {
+      ok: true,
+      messageId: inserted.id,
+      createdAt: inserted.created_at,
+      message: messageDto,
+    },
     { status: 201 }
   );
 }

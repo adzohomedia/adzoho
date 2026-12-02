@@ -167,6 +167,8 @@ export function GroupWorkspaceClient({
   const ticketFileInputRef = useRef<HTMLInputElement>(null);
   const replyTextareaRef = useRef<HTMLTextAreaElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
+  const realtimeTimerRef = useRef<number | null>(null);
+  const recentSentIdsRef = useRef<Set<string>>(new Set());
   const replyInputId = useId();
   const threadSearchId = useId();
   const ticketTitleId = useId();
@@ -296,8 +298,18 @@ export function GroupWorkspaceClient({
       await supabase.realtime.setAuth(session.access_token);
       if (cancelled) return;
 
-      const handleChange = () => {
-        void refreshWorkspace();
+      const handleChange = (payload?: { new?: { id?: string } }) => {
+        const eventRecordId = payload?.new?.id;
+        if (eventRecordId && recentSentIdsRef.current.has(eventRecordId)) {
+          return;
+        }
+        if (realtimeTimerRef.current !== null) {
+          window.clearTimeout(realtimeTimerRef.current);
+        }
+        realtimeTimerRef.current = window.setTimeout(() => {
+          realtimeTimerRef.current = null;
+          void refreshWorkspace();
+        }, 300);
       };
 
       activeChannel = supabase
@@ -330,7 +342,7 @@ export function GroupWorkspaceClient({
             table: 'tickets',
             filter: `group_id=eq.${group.id}`,
           },
-          handleChange
+          () => handleChange()
         )
         .on(
           'postgres_changes',
@@ -340,7 +352,7 @@ export function GroupWorkspaceClient({
             table: 'tickets',
             filter: `group_id=eq.${group.id}`,
           },
-          handleChange
+          () => handleChange()
         )
         .subscribe();
     }
@@ -349,6 +361,10 @@ export function GroupWorkspaceClient({
 
     return () => {
       cancelled = true;
+      if (realtimeTimerRef.current !== null) {
+        window.clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
       authSubscription.unsubscribe();
       if (activeChannel) {
         void supabase.removeChannel(activeChannel);
@@ -458,38 +474,88 @@ export function GroupWorkspaceClient({
       return;
     }
 
-    const quotePrefix = replyTarget
-      ? `> ${replyTarget.senderDisplayName}: ${replyTarget.content.replace(/\s+/g, ' ').trim().slice(0, 140) || 'Attachment'}\n\n`
+    const prevReplyText = replyText;
+    const prevReplyTarget = replyTarget;
+    const prevAttachments = pendingAttachments;
+    const isInternal = canUseInternalNotes && isInternalNote;
+    const activeTicketId = selectedTicketId === 'all' ? null : selectedTicketId;
+
+    const quotePrefix = prevReplyTarget
+      ? `> ${prevReplyTarget.senderDisplayName}: ${prevReplyTarget.content.replace(/\s+/g, ' ').trim().slice(0, 140) || 'Attachment'}\n\n`
       : '';
     const finalContent = trimmed ? `${quotePrefix}${trimmed}` : quotePrefix.trim();
 
+    const tempId = `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const viewerName =
+      members.find((m) => m.id === viewerId)?.displayName ??
+      (viewerRole === 'admin' ? 'Agency Admin' : 'You');
+    const optimisticMsg: ThreadMessageDTO = {
+      id: tempId,
+      groupId: group.id,
+      ticketId: activeTicketId,
+      senderId: viewerId,
+      senderDisplayName: viewerName,
+      senderRole: viewerRole,
+      content: finalContent,
+      isInternal,
+      source: 'web',
+      redacted: false,
+      readByAdmin: viewerRole === 'admin',
+      createdAt: new Date().toISOString(),
+      attachments: prevAttachments,
+    };
+
+    // Optimistic instant render before network response
+    setMessages((prev) => [...prev, optimisticMsg]);
+    setReplyText('');
+    setReplyTarget(null);
+    writeDraftToStorage(draftStorageKey, '');
+    setPendingAttachments([]);
     setSending(true);
+    requestAnimationFrame(() => scrollToLatest('smooth'));
+
     try {
       const res = await fetch(`/api/groups/${group.id}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           content: finalContent,
-          ticketId: selectedTicketId === 'all' ? null : selectedTicketId,
-          isInternal: canUseInternalNotes && isInternalNote,
-          attachmentIds: pendingAttachments.map((a) => a.id),
+          ticketId: activeTicketId,
+          isInternal,
+          attachmentIds: prevAttachments.map((a) => a.id),
         }),
       });
 
       const data = await res.json();
       if (!res.ok) {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        setReplyText(prevReplyText);
+        setReplyTarget(prevReplyTarget);
+        writeDraftToStorage(draftStorageKey, prevReplyText);
+        setPendingAttachments(prevAttachments);
         setComposerError(data.error ?? 'Failed to send message.');
         return;
       }
 
-      setReplyText('');
-      setReplyTarget(null);
-      writeDraftToStorage(draftStorageKey, '');
-      setPendingAttachments([]);
+      if (data.message && typeof data.message === 'object') {
+        const savedMsg = data.message as ThreadMessageDTO;
+        recentSentIdsRef.current.add(savedMsg.id);
+        window.setTimeout(() => {
+          recentSentIdsRef.current.delete(savedMsg.id);
+        }, 4000);
+        setMessages((prev) =>
+          prev.map((m) => (m.id === tempId ? savedMsg : m))
+        );
+      } else {
+        await refreshWorkspace();
+      }
       setLiveStatusText('Message sent.');
-      await refreshWorkspace();
-      scrollToLatest('smooth');
     } catch {
+      setMessages((prev) => prev.filter((m) => m.id !== tempId));
+      setReplyText(prevReplyText);
+      setReplyTarget(prevReplyTarget);
+      writeDraftToStorage(draftStorageKey, prevReplyText);
+      setPendingAttachments(prevAttachments);
       setComposerError('Network error while sending message.');
     } finally {
       setSending(false);
@@ -581,29 +647,94 @@ export function GroupWorkspaceClient({
       assignedTo?: string | null;
     }
   ) {
-    const res = await fetch(`/api/groups/${group.id}/tickets/${ticketId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates),
-    });
-    if (res.ok) {
-      if (updates.status) {
-        setLiveStatusText(`Issue status updated to ${TICKET_STATUS_LABEL[updates.status]}.`);
-      } else {
-        setLiveStatusText('Issue updated.');
+    const previousTickets = tickets;
+    const previousGroup = group;
+
+    setTickets((prev) =>
+      prev.map((t) => {
+        if (t.id !== ticketId) return t;
+        const nextStatus = updates.status ?? t.status;
+        const nextAssignedId =
+          updates.assignedTo !== undefined ? updates.assignedTo : t.assignedToId;
+        const nextAssignedName =
+          updates.assignedTo !== undefined
+            ? updates.assignedTo
+              ? (members.find((m) => m.id === updates.assignedTo)?.displayName ??
+                  t.assignedToName)
+              : null
+            : t.assignedToName;
+        return {
+          ...t,
+          status: nextStatus,
+          priority: updates.priority ?? t.priority,
+          assignedToId: nextAssignedId,
+          assignedToName: nextAssignedName,
+          resolvedAt:
+            updates.status !== undefined
+              ? updates.status === 'resolved'
+                ? new Date().toISOString()
+                : null
+              : t.resolvedAt,
+        };
+      })
+    );
+
+    if (updates.status !== undefined) {
+      const target = previousTickets.find((t) => t.id === ticketId);
+      if (target) {
+        const wasOpen = target.status !== 'resolved';
+        const nowOpen = updates.status !== 'resolved';
+        if (wasOpen !== nowOpen) {
+          setGroup((g) => ({
+            ...g,
+            openTicketsCount: Math.max(
+              0,
+              g.openTicketsCount + (nowOpen ? 1 : -1)
+            ),
+          }));
+        }
       }
-      await refreshWorkspace();
+      setLiveStatusText(`Issue status updated to ${TICKET_STATUS_LABEL[updates.status]}.`);
+    } else {
+      setLiveStatusText('Issue updated.');
+    }
+
+    try {
+      const res = await fetch(`/api/groups/${group.id}/tickets/${ticketId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(updates),
+      });
+      if (!res.ok) {
+        setTickets(previousTickets);
+        setGroup(previousGroup);
+        setLiveStatusText('Could not update issue.');
+      }
+    } catch {
+      setTickets(previousTickets);
+      setGroup(previousGroup);
+      setLiveStatusText('Network error while updating issue.');
     }
   }
 
   async function handleToggleRedact(msgId: string, currentlyRedacted: boolean) {
-    const res = await fetch(`/api/groups/${group.id}/messages/${msgId}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ redacted: !currentlyRedacted }),
-    });
-    if (res.ok) {
-      await refreshWorkspace();
+    const previousMessages = messages;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId ? { ...m, redacted: !currentlyRedacted } : m
+      )
+    );
+    try {
+      const res = await fetch(`/api/groups/${group.id}/messages/${msgId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redacted: !currentlyRedacted }),
+      });
+      if (!res.ok) {
+        setMessages(previousMessages);
+      }
+    } catch {
+      setMessages(previousMessages);
     }
   }
 

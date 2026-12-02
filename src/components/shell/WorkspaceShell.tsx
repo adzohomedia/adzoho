@@ -68,6 +68,13 @@ export function WorkspaceShell({
   const menuId = useId();
   const [signingOut, setSigningOut] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [pendingNav, setPendingNav] = useState<{
+    targetHref: string;
+    fromPath: string;
+  } | null>(null);
+
+  const effectivePath =
+    pendingNav && pendingNav.fromPath === pathname ? pendingNav.targetHref : pathname;
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -81,12 +88,12 @@ export function WorkspaceShell({
   }, []);
 
   const isActive = (item: NavItem) => {
-    if (pathname === item.href) return true;
-    if (item.matchPrefixes?.some((prefix) => pathname.startsWith(prefix))) {
+    if (effectivePath === item.href) return true;
+    if (item.matchPrefixes?.some((prefix) => effectivePath.startsWith(prefix))) {
       return true;
     }
     if (item.matchPrefix) {
-      return pathname.startsWith(`${item.href}/`);
+      return effectivePath.startsWith(`${item.href}/`);
     }
     return false;
   };
@@ -157,6 +164,9 @@ export function WorkspaceShell({
                   <li key={item.href}>
                     <Link
                       href={item.href}
+                      onClick={() =>
+                        setPendingNav({ targetHref: item.href, fromPath: pathname })
+                      }
                       aria-current={active ? 'page' : undefined}
                       className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-md text-sm transition-colors ${
                         active
@@ -235,6 +245,9 @@ export function WorkspaceShell({
                   <li key={item.href}>
                     <Link
                       href={item.href}
+                      onClick={() =>
+                        setPendingNav({ targetHref: item.href, fromPath: pathname })
+                      }
                       aria-current={active ? 'page' : undefined}
                       className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-md text-sm transition-colors ${
                         active
@@ -284,9 +297,12 @@ export function WorkspaceShell({
 
           <Link
             href="/account"
-            aria-current={pathname === '/account' ? 'page' : undefined}
+            onClick={() =>
+              setPendingNav({ targetHref: '/account', fromPath: pathname })
+            }
+            aria-current={effectivePath === '/account' ? 'page' : undefined}
             className={`flex items-center gap-2 px-2 py-1.5 rounded-md text-xs transition-colors ${
-              pathname === '/account'
+              effectivePath === '/account'
                 ? 'bg-[#ffffff] font-medium text-[#141923]'
                 : 'text-[#4b5059] hover:bg-[#efeeea] hover:text-[#141923]'
             }`}

@@ -1,3 +1,4 @@
+import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { getAuthenticatedContext, getHomePathForRole } from '@/lib/data/auth';
 import { hasAnyAdmin } from '@/lib/data/queries';
@@ -14,12 +15,18 @@ export default async function LoginPage() {
     redirect('/');
   }
 
-  const adminExists = await hasAnyAdmin();
+  const cookieStore = await cookies();
+  const hasSessionCookie = cookieStore.getAll().some((c) => c.name.startsWith('sb-'));
+
+  const [adminExists, ctx] = await Promise.all([
+    hasAnyAdmin(),
+    hasSessionCookie ? getAuthenticatedContext() : Promise.resolve(null),
+  ]);
+
   if (!adminExists) {
     redirect('/setup');
   }
 
-  const ctx = await getAuthenticatedContext();
   if (ctx) {
     redirect(getHomePathForRole(ctx.profile.role));
   }
@@ -27,25 +34,27 @@ export default async function LoginPage() {
   // Check if user already passed password auth (aal1) and needs aal2 TOTP verification
   let pendingMfaFactorId: string | null = null;
   let pendingRedirectTo = '/';
-  const supabase = await createServerSupabaseClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (user && typeof supabase.auth.mfa?.getAuthenticatorAssuranceLevel === 'function') {
-    const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
-    if (aal && aal.nextLevel === 'aal2' && aal.currentLevel !== 'aal2') {
-      const { data: factors } = await supabase.auth.mfa.listFactors();
-      const verified = factors?.totp?.find((f) => f.status === 'verified');
-      if (verified) {
-        pendingMfaFactorId = verified.id;
-        const service = createServiceSupabaseClient();
-        const { data: prof } = await service
-          .from('profiles')
-          .select('role')
-          .eq('id', user.id)
-          .maybeSingle();
-        if (prof?.role) {
-          pendingRedirectTo = getHomePathForRole(prof.role as UserRole);
+  if (hasSessionCookie) {
+    const supabase = await createServerSupabaseClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user && typeof supabase.auth.mfa?.getAuthenticatorAssuranceLevel === 'function') {
+      const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (aal && aal.nextLevel === 'aal2' && aal.currentLevel !== 'aal2') {
+        const { data: factors } = await supabase.auth.mfa.listFactors();
+        const verified = factors?.totp?.find((f) => f.status === 'verified');
+        if (verified) {
+          pendingMfaFactorId = verified.id;
+          const service = createServiceSupabaseClient();
+          const { data: prof } = await service
+            .from('profiles')
+            .select('role')
+            .eq('id', user.id)
+            .maybeSingle();
+          if (prof?.role) {
+            pendingRedirectTo = getHomePathForRole(prof.role as UserRole);
+          }
         }
       }
     }

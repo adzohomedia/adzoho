@@ -20,7 +20,7 @@ export default async function AdminGroupDetailPage({
 
   const [workspace, allMembers, groups] = await Promise.all([
     getGroupWorkspaceData({ groupId: id, viewerRole: 'admin', viewerId: ctx.userId }),
-    listAdminMembers(),
+    listAdminMembers({ includeGroups: false }),
     listGroupsForUser({ userId: ctx.userId, role: 'admin', includeArchived: true }),
   ]);
 

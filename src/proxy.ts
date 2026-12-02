@@ -92,8 +92,20 @@ export async function proxy(request: NextRequest) {
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const isProtectedPage =
+    pathname.startsWith('/admin') ||
+    pathname.startsWith('/app') ||
+    pathname.startsWith('/portal') ||
+    pathname.startsWith('/account');
+  const hasSupabaseCookie = request.cookies
+    .getAll()
+    .some((c) => c.name.startsWith('sb-'));
 
-  if (supabaseUrl && supabaseAnonKey) {
+  if (isProtectedPage && !hasSupabaseCookie) {
+    return NextResponse.redirect(new URL('/login', request.url));
+  }
+
+  if (supabaseUrl && supabaseAnonKey && !isApiRoute && !isPrefetch && hasSupabaseCookie) {
     const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
       cookies: {
         getAll() {
@@ -117,12 +129,6 @@ export async function proxy(request: NextRequest) {
 
     const { data: claimsData, error: claimsError } = await supabase.auth.getClaims();
     const hasSession = !claimsError && Boolean(claimsData?.claims?.sub);
-
-    const isProtectedPage =
-      pathname.startsWith('/admin') ||
-      pathname.startsWith('/app') ||
-      pathname.startsWith('/portal') ||
-      pathname.startsWith('/account');
 
     if (isProtectedPage && !hasSession) {
       const loginUrl = new URL('/login', request.url);

@@ -17,22 +17,17 @@ export default async function EmployeeGroupDetailPage({
   const { id } = await params;
   const { ticket } = await searchParams;
 
-  const [access, groups] = await Promise.all([
+  const [access, groups, workspace] = await Promise.all([
     verifyGroupAccess({ userId: ctx.userId, role: ctx.profile.role, groupId: id }),
     listGroupsForUser({ userId: ctx.userId, role: ctx.profile.role, includeArchived: false }),
+    getGroupWorkspaceData({
+      groupId: id,
+      viewerRole: ctx.profile.role,
+      viewerId: ctx.userId,
+    }),
   ]);
 
-  if (!access.allowed) {
-    notFound();
-  }
-
-  const workspace = await getGroupWorkspaceData({
-    groupId: id,
-    viewerRole: ctx.profile.role,
-    viewerId: ctx.userId,
-  });
-
-  if (!workspace.group) {
+  if (!access.allowed || !workspace.group) {
     notFound();
   }
 
