@@ -795,4 +795,137 @@ describe('API route RBAC, privacy & single-admin security guards', () => {
     );
     expect(okRes.status).toBe(200);
   });
+
+  it('enforces auth, suspension checks, and role/internal privacy on /api/mobile/notifications', async () => {
+    const { signMobileFeedToken, encryptText } = await import('@/lib/security/crypto');
+    const { GET } = await import('@/app/api/mobile/notifications/route');
+
+    // 1. Missing or invalid token -> 401
+    const noAuthRes = await GET(new Request('http://localhost/api/mobile/notifications'));
+    expect(noAuthRes.status).toBe(401);
+
+    const badAuthRes = await GET(
+      new Request('http://localhost/api/mobile/notifications', {
+        headers: { Authorization: 'Bearer v1.bad.0000' },
+      })
+    );
+    expect(badAuthRes.status).toBe(401);
+
+    // 2. Suspended user token -> 403
+    const suspendedToken = signMobileFeedToken({ userId: 'client-1', role: 'client' });
+    mockServiceFrom.mockImplementation((table: string) => {
+      if (table === 'profiles') {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({
+                data: { id: 'client-1', role: 'client', status: 'suspended' },
+              }),
+            }),
+          }),
+        };
+      }
+      return {};
+    });
+    const suspRes = await GET(
+      new Request('http://localhost/api/mobile/notifications', {
+        headers: { Authorization: `Bearer ${suspendedToken}` },
+      })
+    );
+    expect(suspRes.status).toBe(403);
+
+    // 3. Active admin receives both message alerts and login alerts without exposing real emails
+    const adminToken = signMobileFeedToken({ userId: 'admin-1', role: 'admin' });
+    const nowIso = new Date().toISOString();
+    const cipherMsg = encryptText('Client deliverable uploaded', process.env.MESSAGE_ENCRYPTION_KEY);
+
+    mockServiceFrom.mockImplementation((table: string) => {
+      if (table === 'profiles') {
+        return {
+          select: () => ({
+            eq: () => ({
+              maybeSingle: async () => ({
+                data: { id: 'admin-1', role: 'admin', status: 'active' },
+              }),
+            }),
+            in: async () => ({
+              data: [{ id: 'client-1', display_name: 'Client Alpha', role: 'client' }],
+            }),
+          }),
+        };
+      }
+      if (table === 'messages') {
+        return {
+          select: () => ({
+            gt: () => ({
+              neq: () => ({
+                eq: () => ({
+                  order: () => ({
+                    limit: async () => ({
+                      data: [
+                        {
+                          id: 'msg-1',
+                          group_id: GROUP_UUID,
+                          sender_id: 'client-1',
+                          encrypted_content: cipherMsg,
+                          is_internal: false,
+                          redacted: false,
+                          created_at: nowIso,
+                        },
+                      ],
+                    }),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'audit_log') {
+        return {
+          select: () => ({
+            in: () => ({
+              gt: () => ({
+                order: () => ({
+                  limit: async () => ({
+                    data: [
+                      {
+                        id: 'audit-1',
+                        actor_id: 'client-1',
+                        action: 'auth.login',
+                        metadata: { role: 'client' },
+                        created_at: nowIso,
+                      },
+                    ],
+                  }),
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      if (table === 'groups') {
+        return {
+          select: () => ({
+            in: async () => ({
+              data: [{ id: GROUP_UUID, name: 'Alpha Room', archived: false }],
+            }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    process.env.ADMIN_EMAIL = '';
+    const adminRes = await GET(
+      new Request('http://localhost/api/mobile/notifications', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    );
+    expect(adminRes.status).toBe(200);
+    const body = await adminRes.json();
+    expect(body.events).toHaveLength(2);
+    expect(body.events.map((e: { kind: string }) => e.kind).sort()).toEqual(['login', 'message']);
+    expect(JSON.stringify(body)).not.toContain('realEmail');
+  });
 });

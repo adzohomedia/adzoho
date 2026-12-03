@@ -191,3 +191,80 @@ export function timingSafeEqualHex(a: string, b: string): boolean {
   const bufB = Buffer.from(b, 'hex');
   return crypto.timingSafeEqual(bufA, bufB);
 }
+
+export interface MobileFeedClaims {
+  userId: string;
+  role: string;
+  exp: number;
+}
+
+export function signMobileFeedToken(
+  params: { userId: string; role: string; ttlSeconds?: number },
+  rawSecret?: string
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ttl = params.ttlSeconds ?? 60 * 60 * 24 * 30;
+  const payload = Buffer.from(
+    JSON.stringify({
+      uid: params.userId,
+      role: params.role,
+      iat: nowSec,
+      exp: nowSec + ttl,
+      ver: 1,
+    }),
+    'utf8'
+  ).toString('base64url');
+  const sig = hmacSha256Hex(`mobile-feed:${payload}`, rawSecret);
+  return `v1.${payload}.${sig}`;
+}
+
+export function verifyMobileFeedToken(
+  token: string,
+  rawSecret?: string
+): MobileFeedClaims | null {
+  const parts = token.trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') {
+    return null;
+  }
+  const payloadB64 = parts[1] ?? '';
+  const providedSig = parts[2] ?? '';
+  if (!payloadB64 || !providedSig) {
+    return null;
+  }
+
+  let expectedSig = '';
+  try {
+    expectedSig = hmacSha256Hex(`mobile-feed:${payloadB64}`, rawSecret);
+  } catch {
+    return null;
+  }
+
+  if (!timingSafeEqualHex(providedSig, expectedSig)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as { uid?: unknown; role?: unknown; exp?: unknown; ver?: unknown };
+    if (
+      parsed.ver !== 1 ||
+      typeof parsed.uid !== 'string' ||
+      typeof parsed.role !== 'string' ||
+      typeof parsed.exp !== 'number'
+    ) {
+      return null;
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.exp <= nowSec) {
+      return null;
+    }
+    return {
+      userId: parsed.uid,
+      role: parsed.role,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}

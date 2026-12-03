@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { AdzohoLogo } from '@/components/brand/AdzohoLogo';
 import { CommandPalette } from '@/components/shell/CommandPalette';
+import { NotificationBridge } from '@/components/notifications/NotificationBridge';
 import type { UserRole } from '@/lib/data/types';
 
 export interface NavItem {
@@ -101,6 +102,7 @@ export function WorkspaceShell({
   async function handleSignOut() {
     setSigningOut(true);
     try {
+      window.AdzohoAndroid?.onSignedOut?.();
       await fetch('/api/auth/logout', { method: 'POST' });
     } finally {
       router.push('/login');
@@ -278,6 +280,7 @@ export function WorkspaceShell({
 
         {/* Sticky Footer Account Block */}
         <div className="pt-3 mt-3 border-t border-[#e5e5e3] shrink-0 space-y-1">
+          <NotificationBridge pathname={pathname} role={role} />
           <div className="flex items-center gap-2.5 px-2 py-1.5">
             <span
               aria-hidden="true"

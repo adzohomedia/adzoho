@@ -11,7 +11,9 @@ import {
   hashPasswordResetToken,
   hmacEmail,
   normalizeEmail,
+  signMobileFeedToken,
   timingSafeEqualHex,
+  verifyMobileFeedToken,
 } from '@/lib/security/crypto';
 import {
   isUuid,
@@ -323,5 +325,33 @@ describe('Attachment validation & XSS prevention', () => {
     expect(cleanWebp.removedCount).toBe(1);
     expect(cleanWebp.bytes[20]! & 0x0c).toBe(0);
     expect(new TextDecoder('latin1').decode(cleanWebp.bytes)).not.toContain('ExifLocation');
+  });
+
+  it('signs and verifies HMAC mobile notification feed tokens with expiry and tamper protection', () => {
+    const token = signMobileFeedToken(
+      { userId: 'user-123', role: 'admin', ttlSeconds: 300 },
+      TEST_SECRET
+    );
+    const claims = verifyMobileFeedToken(token, TEST_SECRET);
+    expect(claims).not.toBeNull();
+    expect(claims?.userId).toBe('user-123');
+    expect(claims?.role).toBe('admin');
+
+    // Tampered payload rejected
+    const [ver, , sig] = token.split('.');
+    const tamperedPayload = Buffer.from(
+      JSON.stringify({ uid: 'hacker', role: 'admin', exp: 9999999999, ver: 1 })
+    ).toString('base64url');
+    expect(verifyMobileFeedToken(`${ver}.${tamperedPayload}.${sig}`, TEST_SECRET)).toBeNull();
+
+    // Wrong secret rejected
+    expect(verifyMobileFeedToken(token, 'another-secret-value-at-least-16')).toBeNull();
+
+    // Expired token rejected
+    const expired = signMobileFeedToken(
+      { userId: 'user-123', role: 'admin', ttlSeconds: -10 },
+      TEST_SECRET
+    );
+    expect(verifyMobileFeedToken(expired, TEST_SECRET)).toBeNull();
   });
 });
